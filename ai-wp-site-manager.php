@@ -3,7 +3,7 @@
  * Plugin Name:       AI WP Site Manager
  * Plugin URI:        https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager
  * Description:       REST endpoints (namespace ai-wp/v1) for plugin/theme updates and theme management, plus {INCLUDE:/path/} content includes and a Settings page to edit llms.txt and robots.txt in place. Used by the team's Claude WordPress connector. Updates itself from GitHub.
- * Version:           1.18.1
+ * Version:           1.19.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            reallife.solutions
@@ -3151,6 +3151,215 @@ function aiwp_register_https_routes() {
 	) );
 }
 
+/* ------------------------------------------------------------------ permalinks */
+
+/*
+ * GET ai-wp/v1/permalinks reports the permalink structure, the category and tag base and three sample post links.
+ * POST {structure, category_base?, tag_base?} changes them the way Settings -> Permalinks does (rewrite rules flushed,
+ * .htaccess rewritten where WordPress manages it), then checks home + /wp-json/, the new link of up to 10 recent posts
+ * (must answer 200) and their old link (should 301 to the new one; reported, not enforced). The old setting is put back
+ * when something that answered before fails now. Single sites only. Managing-server address only.
+ */
+define( 'AIWP_PERMALINKS_SAMPLE', 10 );
+
+function aiwp_permalinks_admin_includes() {
+	require_once ABSPATH . 'wp-admin/includes/file.php';
+	require_once ABSPATH . 'wp-admin/includes/misc.php';
+}
+
+function aiwp_permalinks_sample( $limit ) {
+	return get_posts( array(
+		'post_type'        => 'post',
+		'post_status'      => 'publish',
+		'numberposts'      => $limit,
+		'orderby'          => 'date',
+		'order'            => 'DESC',
+		'suppress_filters' => true,
+	) );
+}
+
+function aiwp_permalinks_setting() {
+	return array(
+		'structure'     => (string) get_option( 'permalink_structure' ),
+		'category_base' => (string) get_option( 'category_base' ),
+		'tag_base'      => (string) get_option( 'tag_base' ),
+	);
+}
+
+function aiwp_permalinks_state() {
+	aiwp_permalinks_admin_includes();
+	$home   = get_home_path();
+	$ht     = $home . '.htaccess';
+	$sample = array();
+	foreach ( aiwp_permalinks_sample( 3 ) as $p ) {
+		$sample[] = array( 'id' => $p->ID, 'link' => get_permalink( $p ) );
+	}
+	return array_merge( aiwp_permalinks_setting(), array(
+		'multisite'         => is_multisite(),
+		'server_rewrite'    => got_url_rewrite(),
+		'htaccess_writable' => got_mod_rewrite() ? ( file_exists( $ht ) ? wp_is_writable( $ht ) : wp_is_writable( $home ) ) : null,
+		'sample'            => $sample,
+	) );
+}
+
+function aiwp_permalinks_clean_structure( $s ) {
+	global $wp_rewrite;
+	$s = trim( (string) $s );
+	if ( '' === $s || '/' !== $s[0] || false !== strpos( $s, '//' ) || ! preg_match( '#^[A-Za-z0-9_./%-]+$#', $s ) ) {
+		return new WP_Error( 'aiwp_permalinks_structure', 'The structure must start with / and contain only letters, digits, - _ . / and %tags%. The Plain (?p=123) setting is not offered here.', array( 'status' => 400 ) );
+	}
+	if ( false === strpos( $s, '%postname%' ) && false === strpos( $s, '%post_id%' ) ) {
+		return new WP_Error( 'aiwp_permalinks_structure', 'The structure must contain %postname% or %post_id%.', array( 'status' => 400 ) );
+	}
+	if ( false !== strpos( preg_replace( '/%[a-z_]+%/', '', $s ), '%' ) ) {
+		return new WP_Error( 'aiwp_permalinks_structure', 'The structure has an unpaired %.', array( 'status' => 400 ) );
+	}
+	preg_match_all( '/%[a-z_]+%/', $s, $m );
+	foreach ( $m[0] as $tag ) {
+		if ( ! in_array( $tag, $wp_rewrite->rewritecode, true ) ) {
+			return new WP_Error( 'aiwp_permalinks_structure', 'Unknown tag ' . $tag . '. Known tags: ' . implode( ' ', $wp_rewrite->rewritecode ), array( 'status' => 400 ) );
+		}
+	}
+	return $s;
+}
+
+function aiwp_permalinks_clean_base( $b, $name ) {
+	$b = trim( (string) $b, " \t/" );
+	if ( '' === $b ) {
+		return '';
+	}
+	if ( ! preg_match( '#^[a-z0-9_-]+(/[a-z0-9_-]+)*$#', $b ) ) {
+		return new WP_Error( 'aiwp_permalinks_base', $name . ' may contain only lowercase letters, digits, - _ and /.', array( 'status' => 400 ) );
+	}
+	return '/' . $b;
+}
+
+function aiwp_permalinks_apply( $setting ) {
+	global $wp_rewrite;
+	aiwp_permalinks_admin_includes();
+	$wp_rewrite->set_permalink_structure( $setting['structure'] );
+	$wp_rewrite->set_category_base( $setting['category_base'] );
+	$wp_rewrite->set_tag_base( $setting['tag_base'] );
+	flush_rewrite_rules( true );
+	do_action( 'litespeed_purge_all' );
+}
+
+/** One request without following redirects, cache-busted. location is returned without the cache-buster. */
+function aiwp_permalinks_get( $url ) {
+	$res = wp_remote_get( add_query_arg( 'aiwp_check', wp_generate_password( 8, false ), $url ), array(
+		'timeout'     => 10,
+		'redirection' => 0,
+		'sslverify'   => apply_filters( 'https_local_ssl_verify', false ),
+		'headers'     => array( 'Cache-Control' => 'no-cache' ),
+	) );
+	if ( is_wp_error( $res ) ) {
+		return array( 'code' => 0, 'error' => $res->get_error_message(), 'location' => '' );
+	}
+	$loc = (string) wp_remote_retrieve_header( $res, 'location' );
+	return array( 'code' => (int) wp_remote_retrieve_response_code( $res ), 'location' => '' === $loc ? '' : remove_query_arg( 'aiwp_check', $loc ) );
+}
+
+function aiwp_permalinks_change( WP_REST_Request $req ) {
+	if ( is_multisite() ) {
+		return new WP_Error( 'aiwp_permalinks_multisite', 'Multisite networks are not supported by this route. Nothing was changed.', array( 'status' => 409 ) );
+	}
+	$old = aiwp_permalinks_setting();
+	$new = array(
+		'structure'     => aiwp_permalinks_clean_structure( $req->get_param( 'structure' ) ),
+		'category_base' => $req->has_param( 'category_base' ) ? aiwp_permalinks_clean_base( $req->get_param( 'category_base' ), 'category_base' ) : $old['category_base'],
+		'tag_base'      => $req->has_param( 'tag_base' ) ? aiwp_permalinks_clean_base( $req->get_param( 'tag_base' ), 'tag_base' ) : $old['tag_base'],
+	);
+	foreach ( $new as $v ) {
+		if ( is_wp_error( $v ) ) {
+			return $v;
+		}
+	}
+	if ( $new === $old ) {
+		return array( 'changed' => false, 'reason' => 'The site already uses this setting.', 'state' => aiwp_permalinks_state() );
+	}
+	if ( function_exists( 'set_time_limit' ) ) {
+		@set_time_limit( 180 );
+	}
+	$posts     = aiwp_permalinks_sample( AIWP_PERMALINKS_SAMPLE );
+	$old_links = array();
+	$old_codes = array();
+	foreach ( $posts as $p ) {
+		$old_links[ $p->ID ] = get_permalink( $p );
+		$r                   = aiwp_permalinks_get( $old_links[ $p->ID ] );
+		$old_codes[ $p->ID ] = $r['code'];
+	}
+	$before = aiwp_site_check();
+	aiwp_permalinks_apply( $new );
+	$after   = aiwp_site_check();
+	$rows    = array();
+	$broken  = array();
+	$missing = array();
+	foreach ( $posts as $p ) {
+		$link = get_permalink( $p );
+		$n    = aiwp_permalinks_get( $link );
+		$row  = array( 'id' => $p->ID, 'old' => $old_links[ $p->ID ], 'new' => $link, 'code_before' => $old_codes[ $p->ID ], 'new_code' => $n['code'] );
+		if ( 200 === $old_codes[ $p->ID ] && 200 !== $n['code'] ) {
+			$broken[] = $p->ID;
+		}
+		if ( $link !== $old_links[ $p->ID ] ) {
+			$o                   = aiwp_permalinks_get( $old_links[ $p->ID ] );
+			$row['old_code']     = $o['code'];
+			$row['old_location'] = $o['location'];
+			$row['redirect_ok']  = in_array( $o['code'], array( 301, 308 ), true ) && untrailingslashit( $o['location'] ) === untrailingslashit( $link );
+			if ( ! $row['redirect_ok'] ) {
+				$missing[] = $p->ID;
+			}
+		}
+		$rows[] = $row;
+	}
+	if ( ( $before['ok'] && ! $after['ok'] ) || $broken ) {
+		aiwp_permalinks_apply( $old );
+		return new WP_Error( 'aiwp_permalinks_rolled_back', 'The site or the new post links stopped answering, so the old permalink setting was put back.', array(
+			'status'       => 409,
+			'tried'        => $new,
+			'check_before' => $before,
+			'check_after'  => $after,
+			'broken'       => $broken,
+			'posts'        => $rows,
+			'state'        => aiwp_permalinks_state(),
+		) );
+	}
+	return array(
+		'changed'           => true,
+		'from'              => $old,
+		'to'                => $new,
+		'check_before'      => $before,
+		'check_after'       => $after,
+		'posts'             => $rows,
+		'redirects_missing' => $missing,
+		'state'             => aiwp_permalinks_state(),
+	);
+}
+
+add_action( 'rest_api_init', 'aiwp_register_permalinks_routes' );
+function aiwp_register_permalinks_routes() {
+	$can = function () {
+		return current_user_can( 'manage_options' ) && aiwp_request_from_api_ip();
+	};
+	register_rest_route( 'ai-wp/v1', '/permalinks', array(
+		array(
+			'methods'             => 'GET',
+			'permission_callback' => $can,
+			'callback'            => 'aiwp_permalinks_state',
+		),
+		array(
+			'methods'             => 'POST',
+			'permission_callback' => $can,
+			'args'                => array(
+				'structure'     => array( 'type' => 'string', 'required' => true ),
+				'category_base' => array( 'type' => 'string' ),
+				'tag_base'      => array( 'type' => 'string' ),
+			),
+			'callback'            => 'aiwp_permalinks_change',
+		),
+	) );
+}
+
 /* ------------------------------------------------------------------ rescue mode (must-use plugin) */
 
 /*
@@ -3454,7 +3663,7 @@ function aiwp_render_security_section() {
 
 /* ------------------------------------------------------------------ self-update */
 
-define( 'CSM_VERSION', '1.18.1' );
+define( 'CSM_VERSION', '1.19.0' );
 define( 'CSM_SLUG', 'ai-wp-site-manager' );
 define( 'CSM_REPO_URL', 'https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager' );
 define( 'CSM_MANIFEST_URL', 'https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/manifest.json' );

@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.19.0
+- Permalinks: GET ai-wp/v1/permalinks reports the permalink structure, category base, tag base, whether the server rewrites URLs and .htaccess is writable, and three sample post links. POST ai-wp/v1/permalinks {structure, category_base?, tag_base?} changes them the way Settings -> Permalinks does (rewrite rules flushed, .htaccess rewritten where WordPress manages it, LiteSpeed cache purged). The structure must start with /, contain %postname% or %post_id% and use only known tags; Plain is refused. Afterwards the home page, /wp-json/ and the new links of the 10 most recent posts are checked, and the old setting is put back (409) if something that answered before fails now. Each post's old link is checked for a 301 to the new one; links without it are listed in redirects_missing. Managing-server address only, single sites only.
+
 ## 1.18.1
 - Files and HTTPS routes keep working when the WordPress file editor is switched off (DISALLOW_FILE_EDIT, also set by Solid / Kadence / iThemes Security's "Disable File Editor"): from the managing server's addresses they then need manage_options instead of edit_plugins / edit_themes. The wp-admin file editor stays off; DISALLOW_FILE_MODS still blocks the routes.
 
