@@ -3,7 +3,7 @@
  * Plugin Name:       AI WP Site Manager
  * Plugin URI:        https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager
  * Description:       REST endpoints (namespace ai-wp/v1) for plugin/theme updates and theme management, plus {INCLUDE:/path/} content includes and a Settings page to edit llms.txt and robots.txt in place. Used by the team's Claude WordPress connector. Updates itself from GitHub.
- * Version:           1.19.0
+ * Version:           1.20.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            reallife.solutions
@@ -3360,6 +3360,320 @@ function aiwp_register_permalinks_routes() {
 	) );
 }
 
+/* ------------------------------------------------------------------ users: review, suspend, delete */
+
+/*
+ * GET ai-wp/v1/users?role=&page=&per_page= lists users with their last login, sessions, application passwords and
+ * flags for suspicious accounts; users hidden from WP_User_Query are found by counting the users table directly.
+ * POST users/<id>/suspend {login}, users/<id>/unsuspend {login}, users/<id>/delete {login, reassign}. The caller, the
+ * owner of a claimed password and the last administrator are never touched. Managing-server address only.
+ */
+define( 'AIWP_LAST_LOGIN_META', 'aiwp_last_login' );
+define( 'AIWP_SUSPENDED_META', 'aiwp_suspended' );
+define( 'AIWP_NEW_ADMIN_DAYS', 30 );
+define( 'AIWP_BULK_ROLES', 'subscriber,customer' );
+define( 'AIWP_GENERIC_LOGINS', 'admin,administrator,root,test,tester,wpadmin,webmaster,user,demo,support,adm,sysadmin' );
+
+add_action( 'wp_login', function ( $login, $user ) {
+	update_user_meta( $user->ID, AIWP_LAST_LOGIN_META, array( 'at' => gmdate( 'c' ), 'ip' => aiwp_client_ip() ) );
+}, 10, 2 );
+
+add_filter( 'authenticate', function ( $user ) {
+	if ( $user instanceof WP_User && aiwp_user_suspended( $user->ID ) ) {
+		return new WP_Error( 'aiwp_suspended', 'This account is suspended.' );
+	}
+	return $user;
+}, 100 );
+
+add_filter( 'wp_is_application_passwords_available_for_user', function ( $available, $user ) {
+	return ( $user instanceof WP_User && aiwp_user_suspended( $user->ID ) ) ? false : $available;
+}, 10, 2 );
+
+function aiwp_user_suspended( $user_id ) {
+	$s = get_user_meta( (int) $user_id, AIWP_SUSPENDED_META, true );
+	return is_array( $s ) ? $s : null;
+}
+
+function aiwp_caps_meta_key() {
+	global $wpdb;
+	return $wpdb->get_blog_prefix() . 'capabilities';
+}
+
+function aiwp_hidden_user_ids() {
+	global $wpdb;
+	$all     = array_map( 'intval', (array) $wpdb->get_col( "SELECT ID FROM {$wpdb->users}" ) );
+	$visible = array_map( 'intval', get_users( array( 'fields' => 'ID', 'number' => -1, 'count_total' => false ) ) );
+	return array_values( array_diff( $all, $visible ) );
+}
+
+function aiwp_protected_user_ids() {
+	$ids = array( get_current_user_id() );
+	foreach ( aiwp_claimed_passwords( aiwp_security_get() ) as $c ) {
+		$ids[] = (int) $c['user_id'];
+	}
+	return array_values( array_unique( array_filter( $ids ) ) );
+}
+
+function aiwp_active_admin_ids() {
+	$out = array();
+	foreach ( get_users( array( 'role' => 'administrator', 'fields' => 'ID', 'number' => -1 ) ) as $id ) {
+		if ( ! aiwp_user_suspended( $id ) ) {
+			$out[] = (int) $id;
+		}
+	}
+	return $out;
+}
+
+function aiwp_login_looks_random( $login ) {
+	$l = strtolower( (string) $login );
+	if ( strlen( $l ) < 8 || ! preg_match( '/^[a-z0-9]+$/', $l ) || ! preg_match( '/\d/', $l ) || ! preg_match( '/[a-z]/', $l ) ) {
+		return false;
+	}
+	return preg_match_all( '/[aeiou]/', $l ) / strlen( $l ) < 0.2;
+}
+
+function aiwp_user_row( WP_User $u, $hidden, $protected, $claimed_uuids ) {
+	$is_admin = user_can( $u, 'manage_options' );
+	$roles    = array_values( (array) $u->roles );
+	$extra    = array();
+	foreach ( (array) $u->caps as $cap => $on ) {
+		if ( $on && ! get_role( $cap ) ) {
+			$extra[] = $cap;
+		}
+	}
+	$sessions = array();
+	foreach ( WP_Session_Tokens::get_instance( $u->ID )->get_all() as $s ) {
+		$sessions[] = array(
+			'login'   => isset( $s['login'] ) ? gmdate( 'c', (int) $s['login'] ) : null,
+			'expires' => isset( $s['expiration'] ) ? gmdate( 'c', (int) $s['expiration'] ) : null,
+			'ip'      => isset( $s['ip'] ) ? (string) $s['ip'] : '',
+			'ua'      => isset( $s['ua'] ) ? substr( (string) $s['ua'], 0, 120 ) : '',
+		);
+	}
+	$apps     = array();
+	$app_used = false;
+	foreach ( WP_Application_Passwords::get_user_application_passwords( $u->ID ) as $a ) {
+		$app_used = $app_used || ! empty( $a['last_used'] );
+		$apps[]   = array(
+			'name'      => (string) $a['name'],
+			'created'   => $a['created'] ? gmdate( 'c', (int) $a['created'] ) : null,
+			'last_used' => $a['last_used'] ? gmdate( 'c', (int) $a['last_used'] ) : null,
+			'last_ip'   => (string) $a['last_ip'],
+			'ours'      => in_array( $a['uuid'], $claimed_uuids, true ),
+		);
+	}
+	$last       = get_user_meta( $u->ID, AIWP_LAST_LOGIN_META, true );
+	$posts      = (int) count_user_posts( $u->ID, array( 'post', 'page' ) );
+	$registered = strtotime( $u->user_registered . ' UTC' );
+	$flags      = array();
+	if ( $hidden ) {
+		$flags[] = 'hidden_from_user_list';
+	}
+	if ( $is_admin && $registered && $registered > time() - AIWP_NEW_ADMIN_DAYS * DAY_IN_SECONDS ) {
+		$flags[] = 'new_admin';
+	}
+	if ( $is_admin && ! in_array( 'administrator', $roles, true ) ) {
+		$flags[] = 'admin_rights_without_admin_role';
+	}
+	if ( $extra ) {
+		$flags[] = 'extra_capabilities';
+	}
+	if ( in_array( strtolower( $u->user_login ), explode( ',', AIWP_GENERIC_LOGINS ), true ) ) {
+		$flags[] = 'generic_login';
+	}
+	if ( aiwp_login_looks_random( $u->user_login ) ) {
+		$flags[] = 'random_login';
+	}
+	if ( $is_admin && ! $posts && ! $sessions && ! $app_used && ! $last ) {
+		$flags[] = 'admin_without_activity';
+	}
+	return array(
+		'id'             => $u->ID,
+		'login'          => $u->user_login,
+		'name'           => $u->display_name,
+		'email'          => $u->user_email,
+		'registered'     => $registered ? gmdate( 'c', $registered ) : null,
+		'roles'          => $roles,
+		'extra_caps'     => $extra,
+		'is_admin'       => $is_admin,
+		'posts'          => $posts,
+		'last_login'     => is_array( $last ) ? $last : null,
+		'sessions'       => $sessions,
+		'app_passwords'  => $apps,
+		'suspended'      => aiwp_user_suspended( $u->ID ),
+		'protected'      => in_array( $u->ID, $protected, true ),
+		'flags'          => $flags,
+	);
+}
+
+function aiwp_users_list( WP_REST_Request $req ) {
+	if ( is_multisite() ) {
+		return new WP_Error( 'aiwp_multisite', 'Not available on multisite.', array( 'status' => 400 ) );
+	}
+	$role     = sanitize_key( (string) $req->get_param( 'role' ) );
+	$per_page = (int) $req->get_param( 'per_page' );
+	$page     = (int) $req->get_param( 'page' );
+	$args     = array( 'number' => $per_page, 'paged' => $page, 'orderby' => 'registered', 'order' => 'DESC', 'count_total' => true );
+	if ( '' !== $role ) {
+		$args['role'] = $role;
+	} else {
+		$args['role__not_in'] = explode( ',', AIWP_BULK_ROLES );
+	}
+	$q         = new WP_User_Query( $args );
+	$hidden    = aiwp_hidden_user_ids();
+	$protected = aiwp_protected_user_ids();
+	$uuids     = (array) aiwp_security_get()['uuids'];
+	$rows      = array();
+	foreach ( $hidden as $id ) {
+		$u = get_userdata( $id );
+		if ( $u ) {
+			$rows[] = aiwp_user_row( $u, true, $protected, $uuids );
+		}
+	}
+	foreach ( $q->get_results() as $u ) {
+		$rows[] = aiwp_user_row( $u, false, $protected, $uuids );
+	}
+	$counts  = count_users();
+	$flagged = 0;
+	foreach ( $rows as $r ) {
+		$flagged += $r['flags'] ? 1 : 0;
+	}
+	return array(
+		'summary' => array(
+			'total_in_database' => (int) $GLOBALS['wpdb']->get_var( "SELECT COUNT(*) FROM {$GLOBALS['wpdb']->users}" ),
+			'by_role'           => $counts['avail_roles'],
+			'hidden_ids'        => $hidden,
+			'active_admins'     => count( aiwp_active_admin_ids() ),
+			'listed'            => '' !== $role ? $role : 'all except ' . AIWP_BULK_ROLES,
+			'flagged_on_page'   => $flagged,
+			'last_login_note'   => 'Last login is recorded from AI WP Site Manager 1.20.0 on.',
+		),
+		'page'    => $page,
+		'pages'   => (int) ceil( $q->get_total() / max( 1, $per_page ) ),
+		'total'   => (int) $q->get_total(),
+		'users'   => $rows,
+	);
+}
+
+function aiwp_user_target( WP_REST_Request $req ) {
+	if ( is_multisite() ) {
+		return new WP_Error( 'aiwp_multisite', 'Not available on multisite.', array( 'status' => 400 ) );
+	}
+	$u = get_userdata( (int) $req->get_param( 'id' ) );
+	if ( ! $u || (string) $req->get_param( 'login' ) !== $u->user_login ) {
+		return new WP_Error( 'aiwp_user_mismatch', 'No user with this id and login; nothing changed.', array( 'status' => 404 ) );
+	}
+	if ( in_array( $u->ID, aiwp_protected_user_ids(), true ) ) {
+		return new WP_Error( 'aiwp_user_protected', 'The calling user and the owner of the managing password are never changed here.', array( 'status' => 409 ) );
+	}
+	$admins = aiwp_active_admin_ids();
+	if ( in_array( $u->ID, $admins, true ) && count( $admins ) <= 1 ) {
+		return new WP_Error( 'aiwp_last_admin', 'This is the last active administrator.', array( 'status' => 409 ) );
+	}
+	return $u;
+}
+
+function aiwp_user_suspend( WP_REST_Request $req ) {
+	$u = aiwp_user_target( $req );
+	if ( is_wp_error( $u ) ) {
+		return $u;
+	}
+	if ( aiwp_user_suspended( $u->ID ) ) {
+		return new WP_Error( 'aiwp_already_suspended', 'The user is already suspended.', array( 'status' => 409 ) );
+	}
+	$caps = get_user_meta( $u->ID, aiwp_caps_meta_key(), true );
+	update_user_meta( $u->ID, AIWP_SUSPENDED_META, array( 'at' => gmdate( 'c' ), 'caps' => is_array( $caps ) ? $caps : array(), 'by' => get_current_user_id() ) );
+	aiwp_alert_queue( 'User suspended', $u->ID );
+	$u->remove_all_caps();
+	$apps = count( WP_Application_Passwords::get_user_application_passwords( $u->ID ) );
+	WP_Application_Passwords::delete_all_application_passwords( $u->ID );
+	$sessions = WP_Session_Tokens::get_instance( $u->ID );
+	$count    = count( $sessions->get_all() );
+	$sessions->destroy_all();
+	return array( 'id' => $u->ID, 'login' => $u->user_login, 'suspended' => true, 'roles_saved' => array_keys( is_array( $caps ) ? $caps : array() ), 'sessions_ended' => $count, 'app_passwords_deleted' => $apps );
+}
+
+function aiwp_user_unsuspend( WP_REST_Request $req ) {
+	if ( is_multisite() ) {
+		return new WP_Error( 'aiwp_multisite', 'Not available on multisite.', array( 'status' => 400 ) );
+	}
+	$u = get_userdata( (int) $req->get_param( 'id' ) );
+	if ( ! $u || (string) $req->get_param( 'login' ) !== $u->user_login ) {
+		return new WP_Error( 'aiwp_user_mismatch', 'No user with this id and login; nothing changed.', array( 'status' => 404 ) );
+	}
+	$s = aiwp_user_suspended( $u->ID );
+	if ( ! $s ) {
+		return new WP_Error( 'aiwp_not_suspended', 'The user is not suspended.', array( 'status' => 409 ) );
+	}
+	update_user_meta( $u->ID, aiwp_caps_meta_key(), $s['caps'] );
+	delete_user_meta( $u->ID, AIWP_SUSPENDED_META );
+	$u = get_userdata( $u->ID );
+	$u->update_user_level_from_caps();
+	aiwp_alert_queue( 'User unsuspended', $u->ID );
+	return array( 'id' => $u->ID, 'login' => $u->user_login, 'suspended' => false, 'roles' => array_values( (array) $u->roles ) );
+}
+
+function aiwp_user_delete( WP_REST_Request $req ) {
+	require_once ABSPATH . 'wp-admin/includes/user.php';
+	$u = aiwp_user_target( $req );
+	if ( is_wp_error( $u ) ) {
+		return $u;
+	}
+	$reassign = (int) $req->get_param( 'reassign' );
+	$target   = get_userdata( $reassign );
+	if ( ! $target || $reassign === $u->ID || aiwp_user_suspended( $reassign ) ) {
+		return new WP_Error( 'aiwp_bad_reassign', 'reassign must be another existing, not suspended user.', array( 'status' => 400 ) );
+	}
+	$posts = (int) count_user_posts( $u->ID, array( 'post', 'page' ) );
+	aiwp_alert_queue( 'User deleted (content to ' . $target->user_login . ')', $u->ID );
+	if ( ! wp_delete_user( $u->ID, $reassign ) ) {
+		return new WP_Error( 'aiwp_delete_failed', 'WordPress did not delete the user.', array( 'status' => 500 ) );
+	}
+	return array( 'id' => $u->ID, 'login' => $u->user_login, 'deleted' => true, 'content_to' => $target->user_login, 'posts_moved' => $posts );
+}
+
+add_action( 'rest_api_init', 'aiwp_register_users_review_routes' );
+function aiwp_register_users_review_routes() {
+	$can_read  = function () {
+		return current_user_can( 'manage_options' ) && current_user_can( 'list_users' ) && aiwp_request_from_api_ip();
+	};
+	$can_write = function () {
+		return current_user_can( 'manage_options' ) && current_user_can( 'delete_users' ) && current_user_can( 'promote_users' ) && aiwp_request_from_api_ip();
+	};
+	register_rest_route( 'ai-wp/v1', '/users', array(
+		'methods'             => 'GET',
+		'permission_callback' => $can_read,
+		'args'                => array(
+			'role'     => array( 'type' => 'string', 'default' => '' ),
+			'page'     => array( 'type' => 'integer', 'default' => 1, 'minimum' => 1 ),
+			'per_page' => array( 'type' => 'integer', 'default' => 100, 'minimum' => 1, 'maximum' => 200 ),
+		),
+		'callback'            => 'aiwp_users_list',
+	) );
+	$user_args = array(
+		'id'    => array( 'type' => 'integer', 'required' => true ),
+		'login' => array( 'type' => 'string', 'required' => true ),
+	);
+	register_rest_route( 'ai-wp/v1', '/users/(?P<id>\d+)/suspend', array(
+		'methods'             => 'POST',
+		'permission_callback' => $can_write,
+		'args'                => $user_args,
+		'callback'            => 'aiwp_user_suspend',
+	) );
+	register_rest_route( 'ai-wp/v1', '/users/(?P<id>\d+)/unsuspend', array(
+		'methods'             => 'POST',
+		'permission_callback' => $can_write,
+		'args'                => $user_args,
+		'callback'            => 'aiwp_user_unsuspend',
+	) );
+	register_rest_route( 'ai-wp/v1', '/users/(?P<id>\d+)/delete', array(
+		'methods'             => 'POST',
+		'permission_callback' => $can_write,
+		'args'                => array_merge( $user_args, array( 'reassign' => array( 'type' => 'integer', 'required' => true, 'minimum' => 1 ) ) ),
+		'callback'            => 'aiwp_user_delete',
+	) );
+}
+
 /* ------------------------------------------------------------------ rescue mode (must-use plugin) */
 
 /*
@@ -3663,7 +3977,7 @@ function aiwp_render_security_section() {
 
 /* ------------------------------------------------------------------ self-update */
 
-define( 'CSM_VERSION', '1.19.0' );
+define( 'CSM_VERSION', '1.20.0' );
 define( 'CSM_SLUG', 'ai-wp-site-manager' );
 define( 'CSM_REPO_URL', 'https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager' );
 define( 'CSM_MANIFEST_URL', 'https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/manifest.json' );
