@@ -3,7 +3,7 @@
  * Plugin Name:       AI WP Site Manager
  * Plugin URI:        https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager
  * Description:       REST endpoints (namespace ai-wp/v1) for plugin/theme updates and theme management, plus {INCLUDE:/path/} content includes and a Settings page to edit llms.txt and robots.txt in place. Used by the team's Claude WordPress connector. Updates itself from GitHub.
- * Version:           1.21.0
+ * Version:           1.21.1
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            reallife.solutions
@@ -4090,20 +4090,47 @@ function aiwp_perf_report( $hours ) {
 	);
 }
 
-function aiwp_perf_status() {
+define( 'AIWP_PERF_SECTIONS', 'php,server,wordpress,cron,action_scheduler,autoload,largest_tables,recording' );
+
+/** ?sections=php,cron limits the answer to those parts (default all), so a part that fails on one site can be isolated. */
+function aiwp_perf_status( WP_REST_Request $req ) {
+	wp_raise_memory_limit( 'admin' );
+	$wanted = array_intersect( explode( ',', AIWP_PERF_SECTIONS ), array_map( 'trim', explode( ',', (string) $req->get_param( 'sections' ) ) ) );
+	$wanted = $wanted ? $wanted : explode( ',', AIWP_PERF_SECTIONS );
+	$out    = array( 'memory_before_mb' => round( memory_get_usage() / 1048576, 1 ) );
+	foreach ( $wanted as $section ) {
+		$out[ $section ] = call_user_func( 'aiwp_perf_status_' . $section );
+	}
+	$out['memory_peak_mb'] = round( memory_get_peak_usage() / 1048576, 1 );
+	return $out;
+}
+
+function aiwp_perf_status_autoload() {
 	global $wpdb;
 	$auto_values = "('yes','on','auto-on','auto')";
 	$autoload    = (array) $wpdb->get_row( "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(option_value)),0) AS bytes FROM {$wpdb->options} WHERE autoload IN {$auto_values}", ARRAY_A ) + array( 'n' => 0, 'bytes' => 0 );
 	$auto_top    = $wpdb->get_results( "SELECT option_name, LENGTH(option_value) AS bytes FROM {$wpdb->options} WHERE autoload IN {$auto_values} ORDER BY bytes DESC LIMIT 15", ARRAY_A );
-	$tables      = $wpdb->get_results( $wpdb->prepare( 'SELECT TABLE_NAME AS name, TABLE_ROWS AS row_estimate, ROUND((DATA_LENGTH + INDEX_LENGTH) / 1048576, 1) AS mb FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s ORDER BY (DATA_LENGTH + INDEX_LENGTH) DESC LIMIT 15', DB_NAME ), ARRAY_A );
-	$as_table    = $wpdb->prefix . 'actionscheduler_actions';
-	$as          = null;
-	if ( $as_table === $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $as_table ) ) ) ) {
-		$as = array(
-			'by_status'    => $wpdb->get_results( "SELECT status, COUNT(*) AS n FROM {$as_table} GROUP BY status", ARRAY_A ),
-			'pending_late' => (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$as_table} WHERE status = 'pending' AND scheduled_date_gmt < UTC_TIMESTAMP() - INTERVAL 10 MINUTE" ),
-		);
+	return array( 'options' => (int) $autoload['n'], 'kb' => (int) round( $autoload['bytes'] / 1024 ), 'largest' => $auto_top );
+}
+
+function aiwp_perf_status_largest_tables() {
+	global $wpdb;
+	return $wpdb->get_results( $wpdb->prepare( 'SELECT TABLE_NAME AS name, TABLE_ROWS AS row_estimate, ROUND((DATA_LENGTH + INDEX_LENGTH) / 1048576, 1) AS mb FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s ORDER BY (DATA_LENGTH + INDEX_LENGTH) DESC LIMIT 15', DB_NAME ), ARRAY_A );
+}
+
+function aiwp_perf_status_action_scheduler() {
+	global $wpdb;
+	$as_table = $wpdb->prefix . 'actionscheduler_actions';
+	if ( $as_table !== $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $as_table ) ) ) ) {
+		return null;
 	}
+	return array(
+		'by_status'    => $wpdb->get_results( "SELECT status, COUNT(*) AS n FROM {$as_table} GROUP BY status", ARRAY_A ),
+		'pending_late' => (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$as_table} WHERE status = 'pending' AND scheduled_date_gmt < UTC_TIMESTAMP() - INTERVAL 10 MINUTE" ),
+	);
+}
+
+function aiwp_perf_status_cron() {
 	$cron_events = 0;
 	$cron_late   = 0;
 	$cron_hooks  = array();
@@ -4116,6 +4143,14 @@ function aiwp_perf_status() {
 			}
 		}
 	}
+	return array( 'events' => $cron_events, 'late_10min' => $cron_late, 'late_hooks' => array_slice( array_keys( $cron_hooks ), 0, 30 ) );
+}
+
+function aiwp_perf_status_recording() {
+	return aiwp_perf_recording_state();
+}
+
+function aiwp_perf_status_php() {
 	$op = null;
 	if ( function_exists( 'opcache_get_status' ) ) {
 		$st = @opcache_get_status( false );
@@ -4131,32 +4166,37 @@ function aiwp_perf_status() {
 			);
 		}
 	}
+	return array(
+		'version'            => PHP_VERSION,
+		'sapi'               => PHP_SAPI,
+		'memory_limit'       => ini_get( 'memory_limit' ),
+		'max_execution_time' => (int) ini_get( 'max_execution_time' ),
+		'opcache'            => $op,
+		'opcache_ini'        => array(
+			'memory_consumption'    => ini_get( 'opcache.memory_consumption' ),
+			'max_accelerated_files' => ini_get( 'opcache.max_accelerated_files' ),
+			'validate_timestamps'   => ini_get( 'opcache.validate_timestamps' ),
+			'revalidate_freq'       => ini_get( 'opcache.revalidate_freq' ),
+		),
+	);
+}
+
+function aiwp_perf_status_server() {
 	$cpus    = null;
 	$cpuinfo = @is_readable( '/proc/cpuinfo' ) ? (string) @file_get_contents( '/proc/cpuinfo' ) : '';
 	if ( '' !== $cpuinfo ) {
 		$cpus = preg_match_all( '/^processor\s*:/m', $cpuinfo );
 	}
+	return array(
+		'load'      => function_exists( 'sys_getloadavg' ) ? @sys_getloadavg() : null,
+		'cpus_seen' => $cpus,
+		'software'  => isset( $_SERVER['SERVER_SOFTWARE'] ) ? substr( (string) $_SERVER['SERVER_SOFTWARE'], 0, 60 ) : null,
+	);
+}
+
+function aiwp_perf_status_wordpress() {
 	$gt_addon = WP_PLUGIN_DIR . '/gtranslate/url_addon/gtranslate.php';
 	return array(
-		'php'          => array(
-			'version'            => PHP_VERSION,
-			'sapi'               => PHP_SAPI,
-			'memory_limit'       => ini_get( 'memory_limit' ),
-			'max_execution_time' => (int) ini_get( 'max_execution_time' ),
-			'opcache'            => $op,
-			'opcache_ini'        => array(
-				'memory_consumption'    => ini_get( 'opcache.memory_consumption' ),
-				'max_accelerated_files' => ini_get( 'opcache.max_accelerated_files' ),
-				'validate_timestamps'   => ini_get( 'opcache.validate_timestamps' ),
-				'revalidate_freq'       => ini_get( 'opcache.revalidate_freq' ),
-			),
-		),
-		'server'       => array(
-			'load'        => function_exists( 'sys_getloadavg' ) ? @sys_getloadavg() : null,
-			'cpus_seen'   => $cpus,
-			'software'    => isset( $_SERVER['SERVER_SOFTWARE'] ) ? substr( (string) $_SERVER['SERVER_SOFTWARE'], 0, 60 ) : null,
-		),
-		'wordpress'    => array(
 			'version'            => get_bloginfo( 'version' ),
 			'wp_cache'           => defined( 'WP_CACHE' ) && WP_CACHE,
 			'advanced_cache'     => file_exists( WP_CONTENT_DIR . '/advanced-cache.php' ),
@@ -4168,12 +4208,6 @@ function aiwp_perf_status() {
 			'theme'              => get_stylesheet(),
 			'litespeed_cache'    => defined( 'LSCWP_V' ) ? LSCWP_V : null,
 			'gtranslate_url_addon' => file_exists( $gt_addon ),
-		),
-		'cron'         => array( 'events' => $cron_events, 'late_10min' => $cron_late, 'late_hooks' => array_slice( array_keys( $cron_hooks ), 0, 30 ) ),
-		'action_scheduler' => $as,
-		'autoload'     => array( 'options' => (int) $autoload['n'], 'kb' => (int) round( $autoload['bytes'] / 1024 ), 'largest' => $auto_top ),
-		'largest_tables' => $tables,
-		'recording'    => aiwp_perf_recording_state(),
 	);
 }
 
@@ -4342,6 +4376,7 @@ function aiwp_register_perf_routes() {
 	register_rest_route( 'ai-wp/v1', '/perf/status', array(
 		'methods'             => 'GET',
 		'permission_callback' => 'aiwp_perf_can',
+		'args'                => array( 'sections' => array( 'type' => 'string', 'default' => '' ) ),
 		'callback'            => 'aiwp_perf_status',
 	) );
 	register_rest_route( 'ai-wp/v1', '/perf/recording', array(
@@ -4691,7 +4726,7 @@ function aiwp_render_security_section() {
 
 /* ------------------------------------------------------------------ self-update */
 
-define( 'CSM_VERSION', '1.21.0' );
+define( 'CSM_VERSION', '1.21.1' );
 define( 'CSM_SLUG', 'ai-wp-site-manager' );
 define( 'CSM_REPO_URL', 'https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager' );
 define( 'CSM_MANIFEST_URL', 'https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/manifest.json' );

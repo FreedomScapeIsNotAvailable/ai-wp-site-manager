@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.21.1
+- perf/status raises the memory limit the way wp-admin does and takes ?sections=php,server,wordpress,cron,action_scheduler,autoload,largest_tables,recording (default all), so a part that runs out of memory on one site can be isolated; the answer includes memory before and peak.
+
 ## 1.21.0
 - Performance status: GET ai-wp/v1/perf/status reports PHP version, memory and time limits, OPcache state (hit rate, memory, full), object cache, page cache drop-in, WP-Cron (late events and their hooks), WooCommerce Action Scheduler queue (by status, late pending), autoloaded options (size and the 15 largest), the 15 largest database tables, server load and the GTranslate sub-directory add-on.
 - Timed performance recording: POST ai-wp/v1/perf/recording {enabled, hours 1..72, reset} writes a must-use plugin that records one line per PHP request (duration, time to plugins_loaded / init / wp_loaded / template_redirect, peak memory, query count, outgoing HTTP calls with host and duration, plugin files slower than 2 ms to load, request type, bot class, GTranslate origin fetch, logged in or not) into the plugin's private folder, up to 30 MB, and removes itself at the deadline. No IP address, user agent or query value is stored, only query parameter names. GET ai-wp/v1/perf/report?hours=24 aggregates it: percentiles, per hour, per request type, per bot, per GTranslate language, slowest paths, query parameter names, outgoing HTTP hosts, average plugin load cost.
