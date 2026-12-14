@@ -101,6 +101,21 @@ itself at the deadline; `wp-config.php` is never edited. If `WP_DEBUG_LOG` is al
 keep going there (`already_logging`). The log stops growing at 5 MB. `{"enabled": false}` switches
 it off and keeps the log readable. On multisite these routes need `manage_network_options`.
 
+## Performance
+
+Managing-server address and `manage_options` only.
+
+- `GET ai-wp/v1/perf/status`: PHP limits, OPcache, object cache, WP-Cron, Action Scheduler queue,
+  autoloaded options, largest tables, server load.
+- `GET|POST ai-wp/v1/perf/recording` with `{"enabled": true, "hours": 24, "reset": false}` (1 to 72
+  hours): a must-use plugin writes one JSON line per PHP request into the plugin's private folder
+  (max 30 MB) and removes itself at the deadline. No IP, user agent or query values are stored.
+- `GET ai-wp/v1/perf/report?hours=24`: aggregates of the recording (percentiles, per hour, per bot,
+  per GTranslate language, slowest paths, outgoing HTTP hosts, plugin load cost).
+- `GET ai-wp/v1/perf/access?hours=24&mb=30`: aggregates of the end of the server access log
+  (cPanel `~/access-logs/<domain>-ssl_log`), when the account can read it. It shows the requests
+  PHP never sees: account-limit 503s, cache hits, GTranslate proxy requests.
+
 ## Content includes
 
 Write `{INCLUDE:/pricepage/}` (or a full URL on the same host) anywhere in a page or post.

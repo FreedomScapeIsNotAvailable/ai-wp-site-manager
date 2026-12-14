@@ -3,7 +3,7 @@
  * Plugin Name:       AI WP Site Manager
  * Plugin URI:        https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager
  * Description:       REST endpoints (namespace ai-wp/v1) for plugin/theme updates and theme management, plus {INCLUDE:/path/} content includes and a Settings page to edit llms.txt and robots.txt in place. Used by the team's Claude WordPress connector. Updates itself from GitHub.
- * Version:           1.20.0
+ * Version:           1.21.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            reallife.solutions
@@ -1973,6 +1973,7 @@ function aiwp_error_logging_disable() {
 
 function aiwp_error_logging_uninstall() {
 	aiwp_error_logging_disable();
+	aiwp_perf_uninstall();
 	delete_site_option( AIWP_ERRLOG_FILE_OPTION );
 	delete_option( AIWP_STUB_SHORTCODES_OPTION );
 	delete_site_option( 'aiwp_salts_rotated' );
@@ -3674,6 +3675,719 @@ function aiwp_register_users_review_routes() {
 	) );
 }
 
+/* ------------------------------------------------------------------ performance: status, timed recording, access log */
+
+/*
+ * GET  ai-wp/v1/perf/status                     -> PHP / OPcache / object cache / cron / Action Scheduler / autoload / tables
+ * GET|POST ai-wp/v1/perf/recording {enabled, hours, reset} -> a must-use plugin writes one JSON line per PHP request
+ *   (duration, phases, memory, queries, outgoing HTTP, slow plugin files, bot class, GTranslate origin fetch) into the
+ *   plugin's private folder until the deadline, then removes itself. No IP, no user agent, no query values are stored.
+ * GET  ai-wp/v1/perf/report?hours=24            -> aggregates of the recording
+ * GET  ai-wp/v1/perf/access?hours=24&mb=30      -> aggregates of the server access log (cPanel access-logs), when readable;
+ *   requests that never reach PHP (503 from the account limits, cache hits, GTranslate's own proxy file) show only here.
+ * Managing-server address only.
+ */
+define( 'AIWP_PERF_OPTION', 'aiwp_perf' );
+define( 'AIWP_PERF_FILE_OPTION', 'aiwp_perf_file' );
+define( 'AIWP_PERF_HOOK', 'aiwp_perf_expire' );
+define( 'AIWP_PERF_MU_FILE', 'aiwp-perf.php' );
+define( 'AIWP_PERF_MAX_BYTES', 31457280 );
+define( 'AIWP_PERF_HOURS_DEFAULT', 24 );
+define( 'AIWP_PERF_HOURS_MAX', 72 );
+define( 'AIWP_PERF_REPORT_MAX_LINES', 300000 );
+define( 'AIWP_PERF_TOP', 25 );
+define( 'AIWP_ACCESS_MB_DEFAULT', 30 );
+define( 'AIWP_ACCESS_MB_MAX', 100 );
+define( 'AIWP_ACCESS_KEYS_MAX', 50000 );
+define( 'AIWP_BOT_RE', '/(googlebot|google-inspectiontool|adsbot-google|storebot-google|bingbot|yandex|baiduspider|duckduckbot|applebot|facebookexternalhit|meta-externalagent|meta-externalfetcher|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-user|perplexitybot|bytespider|amazonbot|petalbot|semrushbot|ahrefsbot|mj12bot|dotbot|dataforseobot|seznambot|ccbot|imagesiftbot|barkrowler|timpibot|awariobot)/i' );
+define( 'AIWP_BOT_GENERIC_RE', '/bot|crawl|spider|slurp|scan|python|curl|wget|go-http|java\/|okhttp|headless|scrapy|httpclient|libwww/i' );
+
+add_action( AIWP_PERF_HOOK, 'aiwp_perf_disable' );
+register_deactivation_hook( __FILE__, 'aiwp_perf_disable' );
+
+function aiwp_perf_can() {
+	return aiwp_site_admin_can() && aiwp_request_from_api_ip();
+}
+
+/** Bot class of a user agent: a known crawler name, 'other-bot', 'empty-ua' or '' for a browser. */
+function aiwp_bot_class( $ua ) {
+	$ua = (string) $ua;
+	if ( '' === trim( $ua ) || '-' === $ua ) {
+		return 'empty-ua';
+	}
+	if ( preg_match( AIWP_BOT_RE, $ua, $m ) ) {
+		return strtolower( $m[1] );
+	}
+	return preg_match( AIWP_BOT_GENERIC_RE, $ua ) ? 'other-bot' : '';
+}
+
+function aiwp_perf_mu_path() {
+	return WPMU_PLUGIN_DIR . '/' . AIWP_PERF_MU_FILE;
+}
+
+function aiwp_perf_is_own_file( $path ) {
+	return 'aiwp-logs' === basename( dirname( $path ) ) && (bool) preg_match( '/^aiwp-perf-[A-Za-z0-9]{16}\.jsonl$/', basename( $path ) );
+}
+
+function aiwp_perf_file() {
+	$file = (string) get_site_option( AIWP_PERF_FILE_OPTION, '' );
+	if ( '' !== $file && aiwp_perf_is_own_file( $file ) && @is_dir( dirname( $file ) ) && ! @is_link( dirname( $file ) ) && ! @is_link( $file ) && is_writable( dirname( $file ) ) ) {
+		return $file;
+	}
+	$dir = aiwp_private_dir( 'aiwp-logs' );
+	if ( null === $dir ) {
+		return new WP_Error( 'aiwp_perf_dir', 'No writable private folder for the recording.', array( 'status' => 500 ) );
+	}
+	$file = $dir . '/aiwp-perf-' . wp_generate_password( 16, false ) . '.jsonl';
+	update_site_option( AIWP_PERF_FILE_OPTION, $file );
+	return $file;
+}
+
+function aiwp_perf_mu_source() {
+	$src = <<<'AIWPPERF'
+<?php
+/*
+ * Plugin Name: AI WP Site Manager - timed performance recording
+ * Description: Written by AI WP Site Manager (ai-wp/v1/perf/recording). Writes one line per PHP request until the deadline, then removes itself.
+ */
+defined( 'ABSPATH' ) || exit;
+( function () {
+	$s = get_site_option( '__OPT__' );
+	if ( ! is_array( $s ) || empty( $s['until'] ) || time() >= (int) $s['until'] ) {
+		delete_site_option( '__OPT__' );
+		@unlink( __FILE__ );
+		return;
+	}
+	$f = isset( $s['file'] ) ? (string) $s['file'] : '';
+	if ( '' === $f || @is_link( $f ) || @is_link( dirname( $f ) ) || 'aiwp-logs' !== basename( dirname( $f ) ) || ! preg_match( '/^aiwp-perf-[A-Za-z0-9]{16}\.jsonl$/', basename( $f ) ) ) {
+		return;
+	}
+	clearstatcache( true, $f );
+	if ( @file_exists( $f ) && @filesize( $f ) > __MAX__ ) {
+		return;
+	}
+	$t0   = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime( true );
+	$ms   = function ( $t ) use ( $t0 ) {
+		return (int) round( ( $t - $t0 ) * 1000 );
+	};
+	$ph   = array( 'mu' => $ms( microtime( true ) ) );
+	$last = microtime( true );
+	$pl   = array();
+	$http = array();
+	$open = array();
+	add_action( 'muplugins_loaded', function () use ( &$last ) {
+		$last = microtime( true );
+	}, PHP_INT_MAX );
+	add_action( 'plugin_loaded', function ( $file ) use ( &$last, &$pl ) {
+		$now  = microtime( true );
+		$cost = (int) round( ( $now - $last ) * 1000 );
+		$last = $now;
+		if ( $cost >= 2 ) {
+			$slug        = dirname( plugin_basename( $file ) );
+			$slug        = '.' === $slug ? basename( $file, '.php' ) : $slug;
+			$pl[ $slug ] = $cost;
+		}
+	}, PHP_INT_MAX );
+	foreach ( array( 'plugins_loaded' => 'pl', 'init' => 'in', 'wp_loaded' => 'wl', 'template_redirect' => 'tr' ) as $hook => $key ) {
+		add_action( $hook, function () use ( &$ph, $key, $ms ) {
+			$ph[ $key ] = $ms( microtime( true ) );
+		}, -999999 );
+	}
+	add_filter( 'pre_http_request', function ( $pre, $args, $url ) use ( &$open ) {
+		if ( false === $pre ) {
+			$open[ md5( (string) $url ) ][] = microtime( true );
+		}
+		return $pre;
+	}, PHP_INT_MAX, 3 );
+	add_action( 'http_api_debug', function ( $resp, $ctx, $cls, $args, $url ) use ( &$open, &$http ) {
+		$k     = md5( (string) $url );
+		$start = empty( $open[ $k ] ) ? null : array_pop( $open[ $k ] );
+		if ( count( $http ) < 20 ) {
+			$http[] = array(
+				'h'  => (string) wp_parse_url( (string) $url, PHP_URL_HOST ),
+				'ms' => null === $start ? null : (int) round( ( microtime( true ) - $start ) * 1000 ),
+				'c'  => is_wp_error( $resp ) ? 'err' : (int) wp_remote_retrieve_response_code( $resp ),
+			);
+		}
+	}, 10, 5 );
+	add_action( 'shutdown', function () use ( $f, $ms, &$ph, &$pl, &$http ) {
+		global $wpdb;
+		$ua  = isset( $_SERVER['HTTP_USER_AGENT'] ) ? (string) $_SERVER['HTTP_USER_AGENT'] : '';
+		$uri = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '';
+		$qk  = array();
+		foreach ( array_slice( array_keys( (array) $_GET ), 0, 10 ) as $k ) {
+			$k = strtolower( preg_replace( '/[^A-Za-z0-9_-]/', '', (string) $k ) );
+			if ( '' !== $k ) {
+				$qk[] = substr( $k, 0, 30 );
+			}
+		}
+		$gl  = isset( $_SERVER['HTTP_X_GT_LANG'] ) ? preg_replace( '/[^A-Za-z-]/', '', (string) $_SERVER['HTTP_X_GT_LANG'] ) : '';
+		$ctx = 'front';
+		if ( defined( 'WP_CLI' ) && WP_CLI ) {
+			$ctx = 'cli';
+		} elseif ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() ) {
+			$ctx = 'cron';
+		} elseif ( defined( 'REST_REQUEST' ) && REST_REQUEST ) {
+			$ctx = 'rest';
+		} elseif ( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) {
+			$ctx = 'ajax';
+		} elseif ( is_admin() ) {
+			$ctx = 'admin';
+		}
+		arsort( $pl );
+		$row = array(
+			't'   => time(),
+			'm'   => isset( $_SERVER['REQUEST_METHOD'] ) ? substr( preg_replace( '/[^A-Z]/', '', (string) $_SERVER['REQUEST_METHOD'] ), 0, 8 ) : '',
+			'u'   => substr( (string) strtok( $uri, '?' ), 0, 200 ),
+			'qk'  => $qk,
+			's'   => (int) http_response_code(),
+			'd'   => $ms( microtime( true ) ),
+			'ph'  => $ph,
+			'mem' => (int) round( memory_get_peak_usage() / 1048576 ),
+			'q'   => isset( $wpdb->num_queries ) ? (int) $wpdb->num_queries : null,
+			'ctx' => $ctx,
+			'bot' => function_exists( 'aiwp_bot_class' ) ? aiwp_bot_class( $ua ) : ( '' === $ua ? 'empty-ua' : '?' ),
+			'gl'  => substr( (string) $gl, 0, 8 ),
+			'li'  => function_exists( 'is_user_logged_in' ) && is_user_logged_in() ? 1 : 0,
+			'pl'  => array_slice( $pl, 0, 8, true ),
+			'http'=> $http,
+		);
+		$line = json_encode( $row, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE );
+		if ( is_string( $line ) ) {
+			@file_put_contents( $f, $line . "\n", FILE_APPEND | LOCK_EX );
+		}
+	}, PHP_INT_MAX );
+} )();
+AIWPPERF;
+	return str_replace( array( '__OPT__', '__MAX__' ), array( AIWP_PERF_OPTION, (string) AIWP_PERF_MAX_BYTES ), $src );
+}
+
+function aiwp_perf_recording_state() {
+	$s       = get_site_option( AIWP_PERF_OPTION );
+	$until   = is_array( $s ) && ! empty( $s['until'] ) ? (int) $s['until'] : 0;
+	$mu      = file_exists( aiwp_perf_mu_path() );
+	$enabled = $mu && $until > time();
+	$file    = (string) get_site_option( AIWP_PERF_FILE_OPTION, '' );
+	$size    = ( '' !== $file && aiwp_perf_is_own_file( $file ) && @is_file( $file ) ) ? (int) @filesize( $file ) : 0;
+	return array(
+		'enabled'      => $enabled,
+		'until'        => $enabled ? gmdate( 'c', $until ) : null,
+		'seconds_left' => $enabled ? $until - time() : 0,
+		'file_bytes'   => $size,
+		'full'         => $size > AIWP_PERF_MAX_BYTES,
+		'mu_plugin'    => $mu,
+		'limits'       => array( 'hours_default' => AIWP_PERF_HOURS_DEFAULT, 'hours_max' => AIWP_PERF_HOURS_MAX, 'max_bytes' => AIWP_PERF_MAX_BYTES ),
+	);
+}
+
+function aiwp_perf_enable( $hours, $reset ) {
+	$file = aiwp_perf_file();
+	if ( is_wp_error( $file ) ) {
+		return $file;
+	}
+	if ( $reset && file_exists( $file ) && ! @is_link( $file ) ) {
+		@file_put_contents( $file, '', LOCK_EX );
+	}
+	if ( ! file_exists( $file ) ) {
+		@touch( $file );
+		@chmod( $file, 0600 );
+	}
+	if ( @is_link( $file ) || ! is_writable( $file ) ) {
+		return new WP_Error( 'aiwp_perf_file', 'The recording file is not a writable regular file.', array( 'status' => 500 ) );
+	}
+	if ( ! wp_mkdir_p( WPMU_PLUGIN_DIR ) || @is_link( aiwp_perf_mu_path() ) ) {
+		return new WP_Error( 'aiwp_mu_dir', 'Could not create the must-use plugins folder.', array( 'status' => 500 ) );
+	}
+	$until = time() + (int) $hours * HOUR_IN_SECONDS;
+	update_site_option( AIWP_PERF_OPTION, array( 'until' => $until, 'file' => $file ) );
+	if ( false === @file_put_contents( aiwp_perf_mu_path(), aiwp_perf_mu_source(), LOCK_EX ) ) {
+		delete_site_option( AIWP_PERF_OPTION );
+		return new WP_Error( 'aiwp_mu_write', 'Could not write ' . aiwp_perf_mu_path() . '.', array( 'status' => 500 ) );
+	}
+	wp_clear_scheduled_hook( AIWP_PERF_HOOK );
+	wp_schedule_single_event( $until, AIWP_PERF_HOOK );
+	return aiwp_perf_recording_state();
+}
+
+/** Removes the must-use plugin, the scheduled removal and the option; the recording stays readable. */
+function aiwp_perf_disable() {
+	$mu = aiwp_perf_mu_path();
+	if ( file_exists( $mu ) || @is_link( $mu ) ) {
+		@unlink( $mu );
+	}
+	wp_clear_scheduled_hook( AIWP_PERF_HOOK );
+	delete_site_option( AIWP_PERF_OPTION );
+}
+
+function aiwp_perf_uninstall() {
+	aiwp_perf_disable();
+	$file = (string) get_site_option( AIWP_PERF_FILE_OPTION, '' );
+	if ( '' !== $file && aiwp_perf_is_own_file( $file ) && @is_file( $file ) && ! @is_link( $file ) ) {
+		@unlink( $file );
+	}
+	delete_site_option( AIWP_PERF_FILE_OPTION );
+}
+
+function aiwp_percentiles( $values ) {
+	if ( ! $values ) {
+		return array( 'p50' => null, 'p90' => null, 'p95' => null, 'p99' => null, 'max' => null );
+	}
+	sort( $values );
+	$n   = count( $values );
+	$pct = function ( $p ) use ( $values, $n ) {
+		return $values[ min( $n - 1, (int) floor( $p * ( $n - 1 ) ) ) ];
+	};
+	return array( 'p50' => $pct( 0.5 ), 'p90' => $pct( 0.9 ), 'p95' => $pct( 0.95 ), 'p99' => $pct( 0.99 ), 'max' => $values[ $n - 1 ] );
+}
+
+/** Top N of a map name => stats array, ordered by one field. */
+function aiwp_top( $map, $field, $n ) {
+	uasort( $map, function ( $a, $b ) use ( $field ) {
+		return $b[ $field ] <=> $a[ $field ];
+	} );
+	return array_slice( $map, 0, $n, true );
+}
+
+function aiwp_perf_report( $hours ) {
+	$file = (string) get_site_option( AIWP_PERF_FILE_OPTION, '' );
+	if ( '' === $file || ! aiwp_perf_is_own_file( $file ) || ! @is_file( $file ) || @is_link( $file ) ) {
+		return new WP_Error( 'aiwp_perf_none', 'Nothing recorded yet. POST ai-wp/v1/perf/recording {enabled: true} first.', array( 'status' => 404 ) );
+	}
+	$fh = @fopen( $file, 'rb' );
+	if ( ! $fh ) {
+		return new WP_Error( 'aiwp_perf_read', 'Could not open the recording.', array( 'status' => 500 ) );
+	}
+	$since = time() - (int) $hours * HOUR_IN_SECONDS;
+	$dur   = array();
+	$mem   = array();
+	$qs    = array();
+	$hour  = array();
+	$ctx   = array();
+	$bots  = array();
+	$langs = array();
+	$paths = array();
+	$qkeys = array();
+	$hosts = array();
+	$plugs = array();
+	$stat  = array();
+	$phase = array( 'mu' => 0, 'pl' => 0, 'in' => 0, 'wl' => 0, 'tr' => 0 );
+	$phn   = array( 'mu' => 0, 'pl' => 0, 'in' => 0, 'wl' => 0, 'tr' => 0 );
+	$n     = 0;
+	$first = null;
+	$last  = null;
+	$cut   = false;
+	$defaults = array( 'd' => 0, 'mem' => 0, 'q' => null, 'bot' => '', 'gl' => '', 'ctx' => '', 's' => 0, 'u' => '', 'qk' => array(), 'http' => array(), 'pl' => array(), 'ph' => array() );
+	$add      = function ( &$map, $k, $d ) {
+		if ( ! isset( $map[ $k ] ) ) {
+			$map[ $k ] = array( 'requests' => 0, 'ms_total' => 0 );
+		}
+		$map[ $k ]['requests']++;
+		$map[ $k ]['ms_total'] += $d;
+	};
+	while ( false !== ( $line = fgets( $fh ) ) ) {
+		$r = json_decode( $line, true );
+		if ( ! is_array( $r ) || empty( $r['t'] ) || (int) $r['t'] < $since ) {
+			continue;
+		}
+		$r += $defaults;
+		if ( $n >= AIWP_PERF_REPORT_MAX_LINES ) {
+			$cut = true;
+			break;
+		}
+		$n++;
+		$t     = (int) $r['t'];
+		$d     = (int) $r['d'];
+		$first = null === $first ? $t : min( $first, $t );
+		$last  = null === $last ? $t : max( $last, $t );
+		$dur[] = $d;
+		$mem[] = (int) $r['mem'];
+		if ( null !== $r['q'] ) {
+			$qs[] = (int) $r['q'];
+		}
+		$h = gmdate( 'Y-m-d H:00', $t );
+		if ( ! isset( $hour[ $h ] ) ) {
+			$hour[ $h ] = array( 'requests' => 0, 'ms_total' => 0, 'over_5s' => 0, 'max_ms' => 0, 'bots' => 0, 'gtranslate' => 0 );
+		}
+		$hour[ $h ]['requests']++;
+		$hour[ $h ]['ms_total'] += $d;
+		$hour[ $h ]['max_ms']    = max( $hour[ $h ]['max_ms'], $d );
+		$hour[ $h ]['over_5s']  += $d > 5000 ? 1 : 0;
+		$hour[ $h ]['bots']     += '' !== (string) $r['bot'] ? 1 : 0;
+		$hour[ $h ]['gtranslate'] += '' !== (string) $r['gl'] ? 1 : 0;
+		$add( $ctx, '' === (string) $r['ctx'] ? '-' : (string) $r['ctx'], $d );
+		$add( $bots, '' === (string) $r['bot'] ? 'browser' : (string) $r['bot'], $d );
+		$add( $langs, '' === (string) $r['gl'] ? '-' : (string) $r['gl'], $d );
+		$add( $stat, (string) $r['s'], $d );
+		$u = (string) $r['u'];
+		if ( isset( $paths[ $u ] ) || count( $paths ) < AIWP_ACCESS_KEYS_MAX ) {
+			if ( ! isset( $paths[ $u ] ) ) {
+				$paths[ $u ] = array( 'requests' => 0, 'ms_total' => 0, 'max_ms' => 0 );
+			}
+			$paths[ $u ]['requests']++;
+			$paths[ $u ]['ms_total'] += $d;
+			$paths[ $u ]['max_ms']    = max( $paths[ $u ]['max_ms'], $d );
+		}
+		foreach ( (array) $r['qk'] as $k ) {
+			$qkeys[ $k ] = ( isset( $qkeys[ $k ] ) ? $qkeys[ $k ] : 0 ) + 1;
+		}
+		foreach ( (array) $r['http'] as $c ) {
+			$k = (string) $c['h'];
+			if ( ! isset( $hosts[ $k ] ) ) {
+				$hosts[ $k ] = array( 'calls' => 0, 'ms_total' => 0, 'max_ms' => 0, 'errors' => 0 );
+			}
+			$hosts[ $k ]['calls']++;
+			$hosts[ $k ]['ms_total'] += (int) $c['ms'];
+			$hosts[ $k ]['max_ms']    = max( $hosts[ $k ]['max_ms'], (int) $c['ms'] );
+			$hosts[ $k ]['errors']   += ( 'err' === $c['c'] || (int) $c['c'] >= 400 ) ? 1 : 0;
+		}
+		foreach ( (array) $r['pl'] as $k => $ms ) {
+			$plugs[ $k ] = ( isset( $plugs[ $k ] ) ? $plugs[ $k ] : 0 ) + (int) $ms;
+		}
+		foreach ( $phase as $k => $v ) {
+			if ( isset( $r['ph'][ $k ] ) ) {
+				$phase[ $k ] += (int) $r['ph'][ $k ];
+				$phn[ $k ]++;
+			}
+		}
+	}
+	fclose( $fh );
+	foreach ( $hour as &$row ) {
+		$row['avg_ms'] = (int) round( $row['ms_total'] / max( 1, $row['requests'] ) );
+	}
+	unset( $row );
+	ksort( $hour );
+	$avg_phase = array();
+	foreach ( $phase as $k => $v ) {
+		$avg_phase[ $k ] = $phn[ $k ] ? (int) round( $v / $phn[ $k ] ) : null;
+	}
+	$plug_avg = array();
+	arsort( $plugs );
+	foreach ( array_slice( $plugs, 0, AIWP_PERF_TOP, true ) as $k => $v ) {
+		$plug_avg[ $k ] = round( $v / max( 1, $n ), 1 );
+	}
+	arsort( $qkeys );
+	return array(
+		'hours'          => (int) $hours,
+		'requests'       => $n,
+		'cut_at_lines'   => $cut ? AIWP_PERF_REPORT_MAX_LINES : null,
+		'from'           => $first ? gmdate( 'c', $first ) : null,
+		'to'             => $last ? gmdate( 'c', $last ) : null,
+		'duration_ms'    => aiwp_percentiles( $dur ),
+		'memory_mb'      => aiwp_percentiles( $mem ),
+		'queries'        => aiwp_percentiles( $qs ),
+		'phases_avg_ms'  => $avg_phase,
+		'by_hour_utc'    => $hour,
+		'by_context'     => aiwp_top( $ctx, 'ms_total', 20 ),
+		'by_bot'         => aiwp_top( $bots, 'ms_total', 40 ),
+		'by_gtranslate_lang' => aiwp_top( $langs, 'ms_total', 60 ),
+		'by_status'      => aiwp_top( $stat, 'requests', 20 ),
+		'slowest_paths_total' => aiwp_top( $paths, 'ms_total', AIWP_PERF_TOP ),
+		'slowest_paths_max'   => aiwp_top( $paths, 'max_ms', AIWP_PERF_TOP ),
+		'query_keys'     => array_slice( $qkeys, 0, 30, true ),
+		'outgoing_http'  => aiwp_top( $hosts, 'ms_total', AIWP_PERF_TOP ),
+		'plugin_file_load_avg_ms' => $plug_avg,
+		'recording'      => aiwp_perf_recording_state(),
+	);
+}
+
+function aiwp_perf_status() {
+	global $wpdb;
+	$auto_values = "('yes','on','auto-on','auto')";
+	$autoload    = (array) $wpdb->get_row( "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(option_value)),0) AS bytes FROM {$wpdb->options} WHERE autoload IN {$auto_values}", ARRAY_A ) + array( 'n' => 0, 'bytes' => 0 );
+	$auto_top    = $wpdb->get_results( "SELECT option_name, LENGTH(option_value) AS bytes FROM {$wpdb->options} WHERE autoload IN {$auto_values} ORDER BY bytes DESC LIMIT 15", ARRAY_A );
+	$tables      = $wpdb->get_results( $wpdb->prepare( 'SELECT TABLE_NAME AS name, TABLE_ROWS AS row_estimate, ROUND((DATA_LENGTH + INDEX_LENGTH) / 1048576, 1) AS mb FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s ORDER BY (DATA_LENGTH + INDEX_LENGTH) DESC LIMIT 15', DB_NAME ), ARRAY_A );
+	$as_table    = $wpdb->prefix . 'actionscheduler_actions';
+	$as          = null;
+	if ( $as_table === $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $as_table ) ) ) ) {
+		$as = array(
+			'by_status'    => $wpdb->get_results( "SELECT status, COUNT(*) AS n FROM {$as_table} GROUP BY status", ARRAY_A ),
+			'pending_late' => (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$as_table} WHERE status = 'pending' AND scheduled_date_gmt < UTC_TIMESTAMP() - INTERVAL 10 MINUTE" ),
+		);
+	}
+	$cron_events = 0;
+	$cron_late   = 0;
+	$cron_hooks  = array();
+	foreach ( (array) _get_cron_array() as $ts => $hooks ) {
+		foreach ( (array) $hooks as $hook => $runs ) {
+			$cron_events += count( (array) $runs );
+			if ( (int) $ts < time() - 600 ) {
+				$cron_late += count( (array) $runs );
+				$cron_hooks[ $hook ] = true;
+			}
+		}
+	}
+	$op = null;
+	if ( function_exists( 'opcache_get_status' ) ) {
+		$st = @opcache_get_status( false );
+		if ( is_array( $st ) ) {
+			$op = array(
+				'enabled'         => ! empty( $st['opcache_enabled'] ),
+				'cache_full'      => ! empty( $st['cache_full'] ),
+				'used_mb'         => isset( $st['memory_usage']['used_memory'] ) ? round( $st['memory_usage']['used_memory'] / 1048576, 1 ) : null,
+				'free_mb'         => isset( $st['memory_usage']['free_memory'] ) ? round( $st['memory_usage']['free_memory'] / 1048576, 1 ) : null,
+				'hit_rate'        => isset( $st['opcache_statistics']['opcache_hit_rate'] ) ? round( $st['opcache_statistics']['opcache_hit_rate'], 2 ) : null,
+				'cached_scripts'  => isset( $st['opcache_statistics']['num_cached_scripts'] ) ? (int) $st['opcache_statistics']['num_cached_scripts'] : null,
+				'oom_restarts'    => isset( $st['opcache_statistics']['oom_restarts'] ) ? (int) $st['opcache_statistics']['oom_restarts'] : null,
+			);
+		}
+	}
+	$cpus    = null;
+	$cpuinfo = @is_readable( '/proc/cpuinfo' ) ? (string) @file_get_contents( '/proc/cpuinfo' ) : '';
+	if ( '' !== $cpuinfo ) {
+		$cpus = preg_match_all( '/^processor\s*:/m', $cpuinfo );
+	}
+	$gt_addon = WP_PLUGIN_DIR . '/gtranslate/url_addon/gtranslate.php';
+	return array(
+		'php'          => array(
+			'version'            => PHP_VERSION,
+			'sapi'               => PHP_SAPI,
+			'memory_limit'       => ini_get( 'memory_limit' ),
+			'max_execution_time' => (int) ini_get( 'max_execution_time' ),
+			'opcache'            => $op,
+			'opcache_ini'        => array(
+				'memory_consumption'    => ini_get( 'opcache.memory_consumption' ),
+				'max_accelerated_files' => ini_get( 'opcache.max_accelerated_files' ),
+				'validate_timestamps'   => ini_get( 'opcache.validate_timestamps' ),
+				'revalidate_freq'       => ini_get( 'opcache.revalidate_freq' ),
+			),
+		),
+		'server'       => array(
+			'load'        => function_exists( 'sys_getloadavg' ) ? @sys_getloadavg() : null,
+			'cpus_seen'   => $cpus,
+			'software'    => isset( $_SERVER['SERVER_SOFTWARE'] ) ? substr( (string) $_SERVER['SERVER_SOFTWARE'], 0, 60 ) : null,
+		),
+		'wordpress'    => array(
+			'version'            => get_bloginfo( 'version' ),
+			'wp_cache'           => defined( 'WP_CACHE' ) && WP_CACHE,
+			'advanced_cache'     => file_exists( WP_CONTENT_DIR . '/advanced-cache.php' ),
+			'object_cache'       => wp_using_ext_object_cache(),
+			'object_cache_dropin'=> file_exists( WP_CONTENT_DIR . '/object-cache.php' ),
+			'wp_memory_limit'    => defined( 'WP_MEMORY_LIMIT' ) ? WP_MEMORY_LIMIT : null,
+			'disable_wp_cron'    => defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON,
+			'active_plugins'     => count( (array) get_option( 'active_plugins', array() ) ),
+			'theme'              => get_stylesheet(),
+			'litespeed_cache'    => defined( 'LSCWP_V' ) ? LSCWP_V : null,
+			'gtranslate_url_addon' => file_exists( $gt_addon ),
+		),
+		'cron'         => array( 'events' => $cron_events, 'late_10min' => $cron_late, 'late_hooks' => array_slice( array_keys( $cron_hooks ), 0, 30 ) ),
+		'action_scheduler' => $as,
+		'autoload'     => array( 'options' => (int) $autoload['n'], 'kb' => (int) round( $autoload['bytes'] / 1024 ), 'largest' => $auto_top ),
+		'largest_tables' => $tables,
+		'recording'    => aiwp_perf_recording_state(),
+	);
+}
+
+/* -------- server access log (cPanel ~/access-logs) */
+
+function aiwp_access_log_resolve() {
+	$host = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
+	$host = preg_replace( '/^www\./', '', $host );
+	if ( ! preg_match( '/^[a-z0-9.-]{3,253}$/', $host ) ) {
+		return new WP_Error( 'aiwp_access_host', 'The site host cannot be used for a log name.', array( 'status' => 409 ) );
+	}
+	$home    = dirname( rtrim( ABSPATH, '/' ) );
+	$allowed = array( $home, '/usr/local/apache/domlogs', '/etc/apache2/logs/domlogs', '/var/log/apache2/domlogs', '/usr/local/lsws/logs' );
+	$tried   = array();
+	foreach ( array( $host . '-ssl_log', $host ) as $name ) {
+		foreach ( array( $home . '/access-logs/' . $name, $home . '/logs/' . $name ) as $path ) {
+			$tried[] = str_replace( $home, '~', $path );
+			$real    = @realpath( $path );
+			if ( false === $real || basename( $real ) !== $name || ! @is_file( $real ) || ! @is_readable( $real ) ) {
+				continue;
+			}
+			foreach ( $allowed as $root ) {
+				if ( aiwp_path_inside( $real, $root ) ) {
+					return array( 'path' => $real, 'name' => $name );
+				}
+			}
+		}
+	}
+	return new WP_Error( 'aiwp_access_none', 'No readable access log for ' . $host . '.', array( 'status' => 404, 'tried' => $tried ) );
+}
+
+function aiwp_access_bump( &$map, $key, $field, $add = 1 ) {
+	if ( ! isset( $map[ $key ] ) ) {
+		if ( count( $map ) >= AIWP_ACCESS_KEYS_MAX ) {
+			$key = '(other)';
+		}
+		if ( ! isset( $map[ $key ] ) ) {
+			$map[ $key ] = array();
+		}
+	}
+	$map[ $key ][ $field ] = ( isset( $map[ $key ][ $field ] ) ? $map[ $key ][ $field ] : 0 ) + $add;
+}
+
+function aiwp_access_report( $hours, $mb ) {
+	$log = aiwp_access_log_resolve();
+	if ( is_wp_error( $log ) ) {
+		return $log;
+	}
+	$fh = @fopen( $log['path'], 'rb' );
+	if ( ! $fh ) {
+		return new WP_Error( 'aiwp_access_read', 'Could not open the access log.', array( 'status' => 403 ) );
+	}
+	$stat = fstat( $fh );
+	$size = (int) $stat['size'];
+	list( $data, $truncated ) = aiwp_log_read_tail( $fh, $size, (int) $mb * 1048576 );
+	fclose( $fh );
+	$since  = time() - (int) $hours * HOUR_IN_SECONDS;
+	$re     = '/^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) (\S+) "[^"]*" "([^"]*)"/';
+	$tcache = array();
+	$n      = 0;
+	$first  = null;
+	$last   = null;
+	$bytes  = 0;
+	$status = array();
+	$hour   = array();
+	$err5m  = array();
+	$langs  = array();
+	$bots   = array();
+	$paths  = array();
+	$qkeys  = array();
+	$ips    = array();
+	$kinds  = array( 'asset' => 0, 'page' => 0 );
+	$offset = 0;
+	$len    = strlen( $data );
+	while ( $offset < $len ) {
+		$nl   = strpos( $data, "\n", $offset );
+		$nl   = false === $nl ? $len : $nl;
+		$line = substr( $data, $offset, $nl - $offset );
+		$offset = $nl + 1;
+		if ( ! preg_match( $re, $line, $m ) ) {
+			continue;
+		}
+		$tkey = substr( $m[2], 0, 17 );
+		if ( ! isset( $tcache[ $tkey ] ) ) {
+			$dt              = DateTime::createFromFormat( 'd/M/Y:H:i:s O', $m[2] );
+			$tcache[ $tkey ] = $dt ? $dt->getTimestamp() - (int) $dt->format( 's' ) : 0;
+		}
+		$t = $tcache[ $tkey ];
+		if ( $t < $since ) {
+			continue;
+		}
+		$n++;
+		$first  = null === $first ? $t : min( $first, $t );
+		$last   = null === $last ? $t : max( $last, $t );
+		$code   = (int) $m[5];
+		$bytes += ctype_digit( $m[6] ) ? (int) $m[6] : 0;
+		$path   = (string) strtok( $m[4], '?' );
+		$qpos   = strpos( $m[4], '?' );
+		$asset  = (bool) preg_match( '/\.(css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|otf|mp4|webm|pdf|txt|xml)$/i', $path );
+		$bot    = aiwp_bot_class( $m[7] );
+		$lang   = preg_match( '#^/([a-z]{2}|zh-CN|zh-TW)(/|$)#', $path, $lm ) ? $lm[1] : '';
+		$kinds[ $asset ? 'asset' : 'page' ]++;
+		aiwp_access_bump( $status, (string) $code, 'requests' );
+		$h = gmdate( 'Y-m-d H:00', $t );
+		aiwp_access_bump( $hour, $h, 'requests' );
+		aiwp_access_bump( $hour, $h, 'pages', $asset ? 0 : 1 );
+		aiwp_access_bump( $hour, $h, 'bots', '' !== $bot ? 1 : 0 );
+		aiwp_access_bump( $hour, $h, 'translated', '' !== $lang ? 1 : 0 );
+		aiwp_access_bump( $hour, $h, 'status_5xx', $code >= 500 ? 1 : 0 );
+		if ( $code >= 500 ) {
+			aiwp_access_bump( $err5m, gmdate( 'Y-m-d H:i', $t ), (string) $code );
+		}
+		if ( $asset ) {
+			continue;
+		}
+		aiwp_access_bump( $langs, '' === $lang ? '-' : $lang, 'pages' );
+		aiwp_access_bump( $bots, '' === $bot ? 'browser' : $bot, 'pages' );
+		if ( $code >= 500 ) {
+			aiwp_access_bump( $bots, '' === $bot ? 'browser' : $bot, 'status_5xx' );
+			aiwp_access_bump( $langs, '' === $lang ? '-' : $lang, 'status_5xx' );
+		}
+		aiwp_access_bump( $paths, substr( $path, 0, 200 ), 'pages' );
+		if ( false !== $qpos ) {
+			parse_str( (string) substr( $m[4], $qpos + 1 ), $q );
+			foreach ( array_slice( array_keys( (array) $q ), 0, 10 ) as $k ) {
+				$k = strtolower( preg_replace( '/[^A-Za-z0-9_-]/', '', (string) $k ) );
+				if ( '' !== $k ) {
+					aiwp_access_bump( $qkeys, substr( $k, 0, 30 ), 'pages' );
+				}
+			}
+		}
+		$ip = aiwp_ip_normalize( $m[1] );
+		if ( '' !== $ip ) {
+			$masked = false !== strpos( $ip, ':' ) ? implode( ':', array_slice( explode( ':', $ip ), 0, 3 ) ) . '::/48' : preg_replace( '/\.\d+$/', '.0/24', $ip );
+			aiwp_access_bump( $ips, $masked, 'pages' );
+			aiwp_access_bump( $ips, $masked, '' === $bot ? 'browser' : 'bot' );
+		}
+	}
+	ksort( $hour );
+	ksort( $err5m );
+	return array(
+		'log'              => $log['name'],
+		'log_bytes'        => $size,
+		'read_bytes'       => min( $size, (int) $mb * 1048576 ),
+		'read_from_start'  => ! $truncated,
+		'hours'            => (int) $hours,
+		'requests'         => $n,
+		'from'             => $first ? gmdate( 'c', $first ) : null,
+		'to'               => $last ? gmdate( 'c', $last ) : null,
+		'covers_hours'     => ( $first && $last ) ? round( ( $last - $first ) / 3600, 1 ) : 0,
+		'bytes_sent'       => $bytes,
+		'kinds'            => $kinds,
+		'by_status'        => aiwp_top( $status, 'requests', 30 ),
+		'by_hour_utc'      => $hour,
+		'status_5xx_by_minute_utc' => array_slice( $err5m, -120, null, true ),
+		'pages_by_lang'    => aiwp_top( $langs, 'pages', 60 ),
+		'pages_by_bot'     => aiwp_top( $bots, 'pages', 40 ),
+		'top_pages'        => aiwp_top( $paths, 'pages', 40 ),
+		'query_keys'       => aiwp_top( $qkeys, 'pages', 30 ),
+		'top_networks'     => aiwp_top( $ips, 'pages', 20 ),
+	);
+}
+
+add_action( 'rest_api_init', 'aiwp_register_perf_routes' );
+function aiwp_register_perf_routes() {
+	register_rest_route( 'ai-wp/v1', '/perf/status', array(
+		'methods'             => 'GET',
+		'permission_callback' => 'aiwp_perf_can',
+		'callback'            => 'aiwp_perf_status',
+	) );
+	register_rest_route( 'ai-wp/v1', '/perf/recording', array(
+		array(
+			'methods'             => 'GET',
+			'permission_callback' => 'aiwp_perf_can',
+			'callback'            => 'aiwp_perf_recording_state',
+		),
+		array(
+			'methods'             => 'POST',
+			'permission_callback' => 'aiwp_perf_can',
+			'args'                => array(
+				'enabled' => array( 'required' => true, 'type' => 'boolean' ),
+				'hours'   => array( 'type' => 'integer', 'default' => AIWP_PERF_HOURS_DEFAULT, 'minimum' => 1, 'maximum' => AIWP_PERF_HOURS_MAX ),
+				'reset'   => array( 'type' => 'boolean', 'default' => false ),
+			),
+			'callback'            => function ( $req ) {
+				if ( ! $req->get_param( 'enabled' ) ) {
+					aiwp_perf_disable();
+					return aiwp_perf_recording_state();
+				}
+				return aiwp_perf_enable( (int) $req->get_param( 'hours' ), (bool) $req->get_param( 'reset' ) );
+			},
+		),
+	) );
+	register_rest_route( 'ai-wp/v1', '/perf/report', array(
+		'methods'             => 'GET',
+		'permission_callback' => 'aiwp_perf_can',
+		'args'                => array( 'hours' => array( 'type' => 'integer', 'default' => 24, 'minimum' => 1, 'maximum' => 168 ) ),
+		'callback'            => function ( $req ) {
+			return aiwp_perf_report( (int) $req->get_param( 'hours' ) );
+		},
+	) );
+	register_rest_route( 'ai-wp/v1', '/perf/access', array(
+		'methods'             => 'GET',
+		'permission_callback' => 'aiwp_perf_can',
+		'args'                => array(
+			'hours' => array( 'type' => 'integer', 'default' => 24, 'minimum' => 1, 'maximum' => 168 ),
+			'mb'    => array( 'type' => 'integer', 'default' => AIWP_ACCESS_MB_DEFAULT, 'minimum' => 1, 'maximum' => AIWP_ACCESS_MB_MAX ),
+		),
+		'callback'            => function ( $req ) {
+			return aiwp_access_report( (int) $req->get_param( 'hours' ), (int) $req->get_param( 'mb' ) );
+		},
+	) );
+}
+
 /* ------------------------------------------------------------------ rescue mode (must-use plugin) */
 
 /*
@@ -3977,7 +4691,7 @@ function aiwp_render_security_section() {
 
 /* ------------------------------------------------------------------ self-update */
 
-define( 'CSM_VERSION', '1.20.0' );
+define( 'CSM_VERSION', '1.21.0' );
 define( 'CSM_SLUG', 'ai-wp-site-manager' );
 define( 'CSM_REPO_URL', 'https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager' );
 define( 'CSM_MANIFEST_URL', 'https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/manifest.json' );
