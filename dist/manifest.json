@@ -1,11 +1,11 @@
 {
   "name": "AI WP Site Manager",
   "slug": "ai-wp-site-manager",
-  "version": "1.21.1",
-  "package": "https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/ai-wp-site-manager-1.21.1.zip",
+  "version": "1.21.2",
+  "package": "https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/ai-wp-site-manager-1.21.2.zip",
   "requires": "5.8",
   "requires_php": "7.4",
   "tested": "",
-  "sha256": "bf27bd743287237406c8f58154b48e1fcc40f9721770b70bf9a492f77a27960b",
-  "changelog": "<h4>1.21.1</h4><ul><li>perf/status raises the memory limit the way wp-admin does and takes ?sections=php,server,wordpress,cron,action_scheduler,autoload,largest_tables,recording (default all), so a part that runs out of memory on one site can be isolated; the answer includes memory before and peak.</li></ul>"
+  "sha256": "0e6a30d328ff1748906a6f69fafa9ca946c21543f53050654775b2a62b9c81f6",
+  "changelog": "<h4>1.21.2</h4><ul><li>The recording also notes whether a request carried any cookie and whether it was an XHR/PJAX request; perf/report adds `shop_filter_requests`: shop filter/sort requests (filter_, stock_status, per_page, ...) split by original or translated, bot class, context, status and cookie. Switch recording on again after the update so the new fields are written.</li></ul>"
 }

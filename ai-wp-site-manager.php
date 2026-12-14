@@ -3,7 +3,7 @@
  * Plugin Name:       AI WP Site Manager
  * Plugin URI:        https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager
  * Description:       REST endpoints (namespace ai-wp/v1) for plugin/theme updates and theme management, plus {INCLUDE:/path/} content includes and a Settings page to edit llms.txt and robots.txt in place. Used by the team's Claude WordPress connector. Updates itself from GitHub.
- * Version:           1.21.1
+ * Version:           1.21.2
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            reallife.solutions
@@ -3849,6 +3849,8 @@ defined( 'ABSPATH' ) || exit;
 			'bot' => function_exists( 'aiwp_bot_class' ) ? aiwp_bot_class( $ua ) : ( '' === $ua ? 'empty-ua' : '?' ),
 			'gl'  => substr( (string) $gl, 0, 8 ),
 			'li'  => function_exists( 'is_user_logged_in' ) && is_user_logged_in() ? 1 : 0,
+			'ck'  => empty( $_COOKIE ) ? 0 : 1,
+			'xr'  => ( ! empty( $_SERVER['HTTP_X_REQUESTED_WITH'] ) || ! empty( $_SERVER['HTTP_X_PJAX'] ) ) ? 1 : 0,
 			'pl'  => array_slice( $pl, 0, 8, true ),
 			'http'=> $http,
 		);
@@ -3948,6 +3950,8 @@ function aiwp_top( $map, $field, $n ) {
 	return array_slice( $map, 0, $n, true );
 }
 
+define( 'AIWP_SHOP_QUERY_RE', '/^(filter_|query_type_|orderby$|per_page$|per_row$|shop_view$|stock_status$|min_price$|max_price$|rating_filter$)/' );
+
 function aiwp_perf_report( $hours ) {
 	$file = (string) get_site_option( AIWP_PERF_FILE_OPTION, '' );
 	if ( '' === $file || ! aiwp_perf_is_own_file( $file ) || ! @is_file( $file ) || @is_link( $file ) ) {
@@ -3970,13 +3974,14 @@ function aiwp_perf_report( $hours ) {
 	$hosts = array();
 	$plugs = array();
 	$stat  = array();
+	$shopq = array();
 	$phase = array( 'mu' => 0, 'pl' => 0, 'in' => 0, 'wl' => 0, 'tr' => 0 );
 	$phn   = array( 'mu' => 0, 'pl' => 0, 'in' => 0, 'wl' => 0, 'tr' => 0 );
 	$n     = 0;
 	$first = null;
 	$last  = null;
 	$cut   = false;
-	$defaults = array( 'd' => 0, 'mem' => 0, 'q' => null, 'bot' => '', 'gl' => '', 'ctx' => '', 's' => 0, 'u' => '', 'qk' => array(), 'http' => array(), 'pl' => array(), 'ph' => array() );
+	$defaults = array( 'd' => 0, 'mem' => 0, 'q' => null, 'bot' => '', 'gl' => '', 'ctx' => '', 's' => 0, 'ck' => null, 'xr' => null, 'u' => '', 'qk' => array(), 'http' => array(), 'pl' => array(), 'ph' => array() );
 	$add      = function ( &$map, $k, $d ) {
 		if ( ! isset( $map[ $k ] ) ) {
 			$map[ $k ] = array( 'requests' => 0, 'ms_total' => 0 );
@@ -4027,8 +4032,13 @@ function aiwp_perf_report( $hours ) {
 			$paths[ $u ]['ms_total'] += $d;
 			$paths[ $u ]['max_ms']    = max( $paths[ $u ]['max_ms'], $d );
 		}
+		$is_shop_query = false;
 		foreach ( (array) $r['qk'] as $k ) {
 			$qkeys[ $k ] = ( isset( $qkeys[ $k ] ) ? $qkeys[ $k ] : 0 ) + 1;
+			$is_shop_query = $is_shop_query || preg_match( AIWP_SHOP_QUERY_RE, (string) $k );
+		}
+		if ( $is_shop_query ) {
+			$add( $shopq, ( '' === (string) $r['gl'] ? 'original' : 'translated' ) . ' | ' . ( '' === (string) $r['bot'] ? 'browser' : (string) $r['bot'] ) . ' | ' . ( '' === (string) $r['ctx'] ? '-' : (string) $r['ctx'] ) . ' | ' . (string) $r['s'] . ' | ' . ( null === $r['ck'] ? 'cookie ?' : ( $r['ck'] ? 'cookie' : 'no cookie' ) ) . ( $r['xr'] ? ' | xhr' : '' ), $d );
 		}
 		foreach ( (array) $r['http'] as $c ) {
 			$k = (string) $c['h'];
@@ -4084,6 +4094,7 @@ function aiwp_perf_report( $hours ) {
 		'slowest_paths_total' => aiwp_top( $paths, 'ms_total', AIWP_PERF_TOP ),
 		'slowest_paths_max'   => aiwp_top( $paths, 'max_ms', AIWP_PERF_TOP ),
 		'query_keys'     => array_slice( $qkeys, 0, 30, true ),
+		'shop_filter_requests' => aiwp_top( $shopq, 'requests', 40 ),
 		'outgoing_http'  => aiwp_top( $hosts, 'ms_total', AIWP_PERF_TOP ),
 		'plugin_file_load_avg_ms' => $plug_avg,
 		'recording'      => aiwp_perf_recording_state(),
@@ -4726,7 +4737,7 @@ function aiwp_render_security_section() {
 
 /* ------------------------------------------------------------------ self-update */
 
-define( 'CSM_VERSION', '1.21.1' );
+define( 'CSM_VERSION', '1.21.2' );
 define( 'CSM_SLUG', 'ai-wp-site-manager' );
 define( 'CSM_REPO_URL', 'https://github.com/FreedomScapeIsNotAvailable/ai-wp-site-manager' );
 define( 'CSM_MANIFEST_URL', 'https://raw.githubusercontent.com/FreedomScapeIsNotAvailable/ai-wp-site-manager/main/dist/manifest.json' );

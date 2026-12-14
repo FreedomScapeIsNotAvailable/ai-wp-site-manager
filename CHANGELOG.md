@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.21.2
+- The recording also notes whether a request carried any cookie and whether it was an XHR/PJAX request; perf/report adds `shop_filter_requests`: shop filter/sort requests (filter_, stock_status, per_page, ...) split by original or translated, bot class, context, status and cookie. Switch recording on again after the update so the new fields are written.
+
 ## 1.21.1
 - perf/status raises the memory limit the way wp-admin does and takes ?sections=php,server,wordpress,cron,action_scheduler,autoload,largest_tables,recording (default all), so a part that runs out of memory on one site can be isolated; the answer includes memory before and peak.
 
